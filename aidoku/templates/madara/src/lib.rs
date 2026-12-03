@@ -17,6 +17,9 @@ pub struct Params {
 	pub popular_order: &'static str,
 	pub latest_order: &'static str,
 	pub ajax_chapters: bool,
+	/// Number chapters by their place in the site's list (oldest is 1) instead of reading numbers out of
+	/// their names. For sites whose entries hold several stories, each numbered on its own.
+	pub sequential_numbers: bool,
 }
 
 pub trait Impl {
@@ -83,8 +86,11 @@ impl<I: Impl> Madara<I> {
 				elements
 					.filter_map(|element| {
 						let link = element
-							.select_first(".post-title a, a.manga-item__link, h3 a, h2 a")?;
-						let title = link.text()?.trim().to_owned();
+							.select_first(".mdr-cg-title a, .post-title a, a.manga-item__link, h3 a, h2 a")?;
+						let title = link.own_text().filter(|text| !text.trim().is_empty())
+							.or_else(|| link.text())?
+							.trim()
+							.to_owned();
 						if title.is_empty() {
 							return None;
 						}
@@ -133,7 +139,7 @@ impl<I: Impl> Madara<I> {
 		let document = Request::get(url)?.html()?;
 		let entries = self.parse_cards(&document);
 		let has_next_page = document
-			.select_first("div.nav-previous, a.nextpostslink, a[rel=next], .pagination .next")
+			.select_first("div.nav-previous, a.nextpostslink, a[rel=next], .pagination .next, #navigation-ajax")
 			.is_some();
 		Ok(MangaPageResult { entries, has_next_page })
 	}
@@ -143,23 +149,47 @@ impl<I: Impl> Madara<I> {
 		document: &aidoku::imports::html::Document,
 		manga_url: &str,
 	) -> Vec<Chapter> {
-		document
+		let sequential = self.params().sequential_numbers;
+		let mut chapters = document
 			.select("li.wp-manga-chapter")
 			.map(|elements| {
 				elements
 					.filter_map(|element| {
 						let link = element.select_first("a")?;
-						let href = link.attr("abs:href").or_else(|| link.attr("href"))?;
-						let title = link.text().map(|text| text.trim().to_owned());
-						let chapter_number = title.as_ref().and_then(|text| extract_number(text));
-						let release = element.select_first(".chapter-release-date, .chapter-release, time");
-						let date_uploaded = release.and_then(|release| {
-							release.attr("datetime").and_then(|value| parse_release_date(&value))
-								.or_else(|| release.attr("title").and_then(|value| parse_release_date(&value)))
-								.or_else(|| release.select_first("[datetime]").and_then(|date| date.attr("datetime")).and_then(|value| parse_release_date(&value)))
-								.or_else(|| release.select_first("[title]").and_then(|date| date.attr("title")).and_then(|value| parse_release_date(&value)))
-								.or_else(|| release.text().and_then(|value| parse_release_date(&value)))
-						});
+						// Locked premium chapters link to "#" until bought.
+						let raw_href = link.attr("href").unwrap_or_default();
+						let raw_href = raw_href.trim();
+						if raw_href.is_empty() || raw_href.starts_with('#') || raw_href.starts_with("javascript:") {
+							return None;
+						}
+						let href = link.attr("abs:href").filter(|value| !value.is_empty()).unwrap_or_else(|| raw_href.into());
+						// The row can also hold "NEW" and page-count labels; the name has its own element in newer themes.
+						let title = element
+							.select_first(".mdr-ct-name, .chapter-name")
+							.and_then(|name| name.text())
+							.or_else(|| link.own_text())
+							.filter(|text| !text.trim().is_empty())
+							.or_else(|| link.text())
+							.map(|text| collapse_whitespace(&text))
+							.filter(|text| !text.is_empty());
+						let chapter_number = if sequential {
+							None
+						} else {
+							title.as_deref().and_then(chapter_number_from_name)
+						};
+						let date_uploaded = element
+							.select_first("img:not(.thumb)")
+							.and_then(|image| image.attr("alt"))
+							.and_then(|value| parse_release_date(&value))
+							.or_else(|| element.select_first("span a[title]").and_then(|link| link.attr("title")).and_then(|value| parse_release_date(&value)))
+							.or_else(|| {
+								let release = element.select_first(".chapter-release-date, .chapter-release, .mdr-ct-date, time")?;
+								release.attr("datetime").and_then(|value| parse_release_date(&value))
+									.or_else(|| release.attr("title").and_then(|value| parse_release_date(&value)))
+									.or_else(|| release.select_first("[datetime]").and_then(|date| date.attr("datetime")).and_then(|value| parse_release_date(&value)))
+									.or_else(|| release.select_first("[title]").and_then(|date| date.attr("title")).and_then(|value| parse_release_date(&value)))
+									.or_else(|| release.text().and_then(|value| parse_release_date(&value)))
+							});
 						Some(Chapter {
 							key: self.absolute_url(&href),
 							title,
@@ -172,16 +202,39 @@ impl<I: Impl> Madara<I> {
 					})
 					.collect::<Vec<_>>()
 			})
-			.unwrap_or_else(|| {
-				vec![Chapter {
-					key: manga_url.into(),
-					title: Some("Chapter".into()),
-					chapter_number: Some(1.0),
-					url: Some(manga_url.into()),
-					language: Some("en".into()),
-					..Default::default()
-				}]
-			})
+			.unwrap_or_default();
+		if chapters.is_empty() {
+			return vec![Chapter {
+				key: manga_url.into(),
+				title: Some("Chapter".into()),
+				chapter_number: Some(1.0),
+				url: Some(manga_url.into()),
+				language: Some("en".into()),
+				..Default::default()
+			}];
+		}
+		if sequential {
+			// The site lists newest first.
+			let count = chapters.len();
+			for (index, chapter) in chapters.iter_mut().enumerate() {
+				chapter.chapter_number = Some((count - index) as f32);
+			}
+		}
+		chapters
+	}
+
+	fn page_urls(&self, document: &aidoku::imports::html::Document) -> Vec<String> {
+		let collect = |selector: &str| {
+			document
+				.select(selector)
+				.map(|elements| elements.filter_map(|element| self.image_url(&element)).collect::<Vec<_>>())
+				.unwrap_or_default()
+		};
+		let pages = collect("div.page-break img, li.blocks-gallery-item img");
+		if !pages.is_empty() {
+			return pages;
+		}
+		collect(".reading-content img, .chapter-content img")
 	}
 }
 
@@ -212,20 +265,22 @@ impl<I: Impl> Source for Madara<I> {
 		let document = Request::get(&manga_url)?.html()?;
 
 		manga.title = document
-			.select_first("div.post-title h3, div.post-title h1, #manga-title > h1, h1")
-			.and_then(|element| element.text())
+			.select_first("div.post-title h3, div.post-title h1, #manga-title > h1, .mdr-ci-title, h1")
+			.and_then(|element| element.own_text().filter(|text| !text.trim().is_empty()).or_else(|| element.text()))
+			.map(|title| collapse_whitespace(&title))
+			.filter(|title| !title.is_empty())
 			.unwrap_or(manga.title);
 		manga.cover = document
-			.select_first("div.summary_image img, .summary_image img, .manga-thumb img")
+			.select_first(".mdr-ci-cover img, div.summary_image img, .summary_image img, .manga-thumb img")
 			.and_then(|element| self.image_url(&element))
 			.or(manga.cover);
 		manga.authors = collect_text(
 			&document,
-			"div.author-content > a, div.manga-authors > a, a[href*='/author/']",
+			".mdr-ci-details dt:contains(Author) + dd a, div.author-content > a, div.manga-authors > a, a[href*='/author/']",
 		);
 		manga.artists = collect_text(
 			&document,
-			"div.artist-content > a, a[href*='/artist/']",
+			".mdr-ci-details dt:contains(Artist) + dd a, div.artist-content > a, a[href*='/artist/']",
 		);
 		manga.description = document
 			.select_first("div.description-summary div.summary__content, div.summary_content div.manga-excerpt, .description-summary")
@@ -233,13 +288,18 @@ impl<I: Impl> Source for Madara<I> {
 			.filter(|value| !value.trim().is_empty());
 		manga.tags = collect_text(
 			&document,
-			"div.genres-content a, div.tags-content a, a[href*='/manga-genre/'], a[href*='/tag/']",
+			".mdr-ci-details dt:contains(Genre) + dd a, .mdr-ci-details dt:contains(Tag) + dd a, div.genres-content a, div.tags-content a, a[href*='/manga-genre/'], a[href*='/tag/']",
 		);
 		manga.status = document
-			.select("div.summary-content, div.summary-heading:contains(Status) + div")
-			.and_then(|mut elements| elements.next_back())
+			.select_first(".mdr-ci-pill[class*=status-]")
 			.and_then(|element| element.text())
 			.map(|status| status_from_text(&status))
+			.filter(|status| *status != MangaStatus::Unknown)
+			.or_else(|| {
+				document
+					.select("div.summary-heading:contains(Status) + div, div.summary-content")
+					.and_then(|elements| elements.filter_map(|element| element.text()).map(|text| status_from_text(&text)).find(|status| *status != MangaStatus::Unknown))
+			})
 			.unwrap_or(MangaStatus::Unknown);
 		manga.url = Some(manga_url.clone());
 		manga.content_rating = ContentRating::NSFW;
@@ -262,20 +322,33 @@ impl<I: Impl> Source for Madara<I> {
 
 	fn get_page_list(&self, _manga: Manga, chapter: Chapter) -> Result<Vec<Page>> {
 		let chapter_url = self.absolute_url(&chapter.key);
-		let document = Request::get(&chapter_url)?.html()?;
-		let pages = document
-			.select("div.page-break img, li.blocks-gallery-item img, .reading-content img, .chapter-content img")
-			.map(|elements| {
-				elements
-					.filter_map(|element| self.image_url(&element))
-					.map(|url| Page {
-						content: PageContent::url(url),
-						..Default::default()
-					})
-					.collect::<Vec<_>>()
+		let mut document = Request::get(&chapter_url)?.html()?;
+		// Paged reading mode shows one image at a time; the list style has them all.
+		if document.select_first("#single-pager").is_some() {
+			let separator = if chapter_url.contains('?') { '&' } else { '?' };
+			document = Request::get(format!("{chapter_url}{separator}style=list"))?.html()?;
+		}
+		let mut seen = Vec::new();
+		let pages = self
+			.page_urls(&document)
+			.into_iter()
+			.filter(|url| {
+				if seen.contains(url) {
+					false
+				} else {
+					seen.push(url.clone());
+					true
+				}
 			})
-			.unwrap_or_default();
+			.map(|url| Page {
+				content: PageContent::url(url),
+				..Default::default()
+			})
+			.collect::<Vec<_>>();
 		if pages.is_empty() {
+			if document.select_first(".content-blocked.login-required").is_some() {
+				bail!("This chapter needs an account. Log in on the website in Web View, then try again.");
+			}
 			bail!("No pages found. The website layout may have changed.");
 		}
 		Ok(pages)
@@ -336,7 +409,7 @@ impl<I: Impl> ImageRequestProvider for Madara<I> {
 		url: String,
 		_context: Option<aidoku::PageContext>,
 	) -> Result<Request> {
-		Ok(Request::get(url)?.header("Referer", self.params().base_url))
+		Ok(Request::get(url)?.header("Referer", &format!("{}/", self.params().base_url)))
 	}
 }
 
@@ -378,6 +451,40 @@ fn status_from_text(value: &str) -> MangaStatus {
 	}
 }
 
+fn collapse_whitespace(value: &str) -> String {
+	value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The chapter number a name states: after "Chapter", "Ch.", "Episode" or "Ep.", else a leading number
+/// ("7 . Title"). Page counts and other numbers in the name are ignored.
+pub fn chapter_number_from_name(name: &str) -> Option<f32> {
+	let lower = name.to_ascii_lowercase();
+	for keyword in ["chapter", "chap.", "chap", "ch.", "ch ", "episode", "ep.", "ep "] {
+		let mut search = lower.as_str();
+		while let Some(index) = search.find(keyword) {
+			let before = search[..index].chars().next_back();
+			let rest = &search[index + keyword.len()..];
+			if before.is_none_or(|ch| !ch.is_ascii_alphanumeric()) {
+				let trimmed = rest.trim_start_matches([' ', '.', ':', '#', '-']);
+				if trimmed.starts_with(|ch: char| ch.is_ascii_digit()) {
+					return extract_number(trimmed);
+				}
+			}
+			search = rest;
+		}
+	}
+	let trimmed = lower.trim_start();
+	if trimmed.starts_with(|ch: char| ch.is_ascii_digit()) {
+		let digits_end = trimmed.find(|ch: char| !(ch.is_ascii_digit() || ch == '.')).unwrap_or(trimmed.len());
+		let rest = &trimmed[digits_end..];
+		// "12 pages", "3D" and the like aren't chapter numbers.
+		if !rest.trim_start().starts_with("page") && !rest.starts_with(|ch: char| ch.is_ascii_alphabetic()) {
+			return extract_number(trimmed);
+		}
+	}
+	None
+}
+
 fn extract_number(value: &str) -> Option<f32> {
 	let mut found = String::new();
 	let mut started = false;
@@ -389,7 +496,7 @@ fn extract_number(value: &str) -> Option<f32> {
 			break;
 		}
 	}
-	found.parse().ok()
+	found.trim_end_matches('.').parse().ok()
 }
 
 /// Dates supplied by the website only; absent/unrecognized dates remain absent.
@@ -406,8 +513,8 @@ pub fn parse_release_date(value: &str) -> Option<i64> {
 		}
 	}
 	let lower = value.to_ascii_lowercase();
-	let seconds = if lower == "today" { Some(0) }
-		else if lower == "yesterday" { Some(86_400) }
+	let seconds = if lower.starts_with("today") { Some(0) }
+		else if lower.starts_with("yesterday") { Some(86_400) }
 		else if lower.ends_with("ago") {
 			let mut words = lower.split_whitespace();
 			let count: i64 = words.next()?.parse().ok()?;
@@ -418,6 +525,8 @@ pub fn parse_release_date(value: &str) -> Option<i64> {
 				"hour" | "hours" => 3_600,
 				"day" | "days" => 86_400,
 				"week" | "weeks" => 604_800,
+				"month" | "months" => 2_592_000,
+				"year" | "years" => 31_536_000,
 				_ => return None,
 			};
 			(count >= 0).then(|| count.checked_mul(multiplier)).flatten()

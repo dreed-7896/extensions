@@ -17,6 +17,7 @@ impl Impl for AllPornComic {
 			popular_order: "views",
 			latest_order: "latest",
 			ajax_chapters: false,
+			sequential_numbers: true,
 		}
 	}
 }

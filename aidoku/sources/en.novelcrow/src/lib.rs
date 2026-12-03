@@ -17,6 +17,7 @@ impl Impl for NovelCrow {
 			popular_order: "trending",
 			latest_order: "latest",
 			ajax_chapters: true,
+			sequential_numbers: false,
 		}
 	}
 }
